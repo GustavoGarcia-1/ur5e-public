@@ -1,0 +1,52 @@
+# arms.yaml: the one place each UR5e is described.
+#
+# Arm names are the keys under `arms:`. Every command takes them
+# (./ur status arm1). Rename freely (left/right, ...), but keep poses.yaml in step.
+#
+# `enabled` decides which arms a command uses when you don't name one.
+# arm2 stays disabled until it is cabled up and `./ur check arm2` passes.
+# In simulation (./ur --sim ...) every arm is available, enabled or not.
+
+defaults:                 # every arm gets these unless it overrides them
+  # Speeds a move uses when it doesn't ask for any.
+  joint_speed: 0.5        # rad/s    (leading joint)
+  joint_accel: 0.8        # rad/s^2
+  linear_speed: 0.10      # m/s      (TCP)
+  linear_accel: 0.5       # m/s^2
+  # Hard caps. A move that asks for more is refused, not clamped.
+  max_joint_speed: 1.0    # rad/s    (UR5e can do 3.14)
+  max_joint_accel: 2.0    # rad/s^2
+  max_linear_speed: 0.25  # m/s
+  max_linear_accel: 1.5   # m/s^2
+  rtde_frequency: 500     # Hz (UR5e maximum)
+  # Floor: the arm's surface must stay this far above the base's mounting surface
+  # (the table), anywhere along a joint move, a played-back motion or a stream.
+  # Measured on UR's collision model of the arm, not on the joint centres. A tool
+  # is not modelled: once one is mounted, add how far it sticks out past the
+  # flange. null turns the check off (wall or ceiling mounts).
+  min_height: 0.03        # m
+
+arms:
+  arm1:
+    enabled: true
+    ip: 192.168.50.2         # as set on its pendant: Settings > System > Network
+    sim_ip: 192.168.56.101   # its URSim stand-in (./ur sim up)
+    # Optional. Leave unset to use the TCP / payload from the pendant's installation.
+    # tcp: [0, 0, 0.15, 0, 0, 0]                 # m and rad (axis-angle), from the flange
+    # payload: {mass: 1.2, cog: [0, 0, 0.05]}    # kg and m, from the flange
+
+  arm2:
+    enabled: false
+    ip: 192.168.50.3         # placeholder: set this static IP on arm2's pendant
+    sim_ip: 192.168.56.102
+
+network:                  # the laptop side of the robot network (./ur net up)
+  interface: eno2         # wired port the arms (or their switch) plug into
+  host_ip: 192.168.50.100/24
+  profile: ur5e           # NetworkManager profile name `./ur net up` creates
+
+sim:
+  image: universalrobots/ursim_e-series:5.26.3   # sim/seed/ matches this version
+  network: urcell-sim
+  subnet: 192.168.56.0/24
+  web_port: 6080          # pendant of the 1st arm at http://localhost:6080/vnc.html, 2nd at 6081, ...

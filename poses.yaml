@@ -1,0 +1,8 @@
+# Named joint poses per arm, in DEGREES, base -> wrist 3.
+# Written by `./ur pose save` and `./ur freedrive --save`; fine to edit by hand.
+# Simulator poses live in poses.sim.yaml and are never used on the real arms.
+
+arm1:
+  wave_start: [90.088, -0.089, -162.026, -108.610, 179.744, 90.198]
+  upright: [90.088, -90.000, 0.000, -90.000, 179.744, 90.198]
+  folded: [90.088, -0.091, -162.023, -108.609, 179.741, 90.203]

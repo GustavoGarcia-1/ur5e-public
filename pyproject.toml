@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "urcell"
+version = "0.1.0"
+description = "Home base for the lab's UR5e arms: config, checks, CLI and a small Python API over ur_rtde."
+requires-python = ">=3.10"
+dependencies = [
+    "ur_rtde==1.6.5",   # tested against PolyScope 5.26 (URSim); bump deliberately
+    "numpy",
+    "PyYAML",
+]
+
+[project.optional-dependencies]
+dev = ["pytest"]
+
+[project.scripts]
+ur = "urcell.cli:main"
+
+[tool.setuptools]
+packages = ["urcell"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+# ROS 2 in PYTHONPATH (sourced in .bashrc) drags in its pytest plugins; they aren't needed here.
+addopts = "-p no:launch_testing -p no:launch_ros -p no:ament_lint -p no:ament_copyright -p no:ament_xmllint -p no:ament_flake8 -p no:ament_pep257"
+markers = ["sim: needs the URSim containers from `./ur sim up` (skipped when they are not running)"]

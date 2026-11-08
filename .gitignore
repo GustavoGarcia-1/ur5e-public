@@ -1,0 +1,12 @@
+.venv/
+__pycache__/
+*.pyc
+*.egg-info/
+.pytest_cache/
+build/
+
+# poses taught in URSim; personal scratch, never used on the real arms
+poses.sim.yaml
+
+# motions recorded against URSim
+motions.sim/
