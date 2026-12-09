@@ -9,21 +9,22 @@
 
 defaults:                 # every arm gets these unless it overrides them
   # Speeds a move uses when it doesn't ask for any.
-  joint_speed: 0.5        # rad/s    (leading joint)
+  joint_speed: 0.3        # rad/s    (leading joint)
   joint_accel: 0.8        # rad/s^2
   linear_speed: 0.10      # m/s      (TCP)
   linear_accel: 0.5       # m/s^2
   # Hard caps. A move that asks for more is refused, not clamped.
-  max_joint_speed: 1.0    # rad/s    (UR5e can do 3.14)
+  # Cell rule (2026-12-07): arm speed at most 10 % of the UR5e's maximum (3.14 rad/s, 1 m/s).
+  # That covers played-back motions and streams too. The pendant speed slider doesn't slow those.
+  max_joint_speed: 0.3    # rad/s    (UR5e can do 3.14)
   max_joint_accel: 2.0    # rad/s^2
-  max_linear_speed: 0.25  # m/s
+  max_linear_speed: 0.10  # m/s
   max_linear_accel: 1.5   # m/s^2
   rtde_frequency: 500     # Hz (UR5e maximum)
   # Floor: the arm's surface must stay this far above the base's mounting surface
   # (the table), anywhere along a joint move, a played-back motion or a stream.
-  # Measured on UR's collision model of the arm, not on the joint centres. A tool
-  # is not modelled: once one is mounted, add how far it sticks out past the
-  # flange. null turns the check off (wall or ceiling mounts).
+  # Measured on UR's collision model of the arm, not on the joint centres, plus a
+  # mounted tool if the arm sets `tool`. null turns the check off (wall or ceiling mounts).
   min_height: 0.03        # m
 
 arms:
@@ -31,19 +32,46 @@ arms:
     enabled: true
     ip: 192.168.50.2         # as set on its pendant: Settings > System > Network
     sim_ip: 192.168.56.101   # its URSim stand-in (./ur sim up)
-    # Optional. Leave unset to use the TCP / payload from the pendant's installation.
-    # tcp: [0, 0, 0.15, 0, 0, 0]                 # m and rad (axis-angle), from the flange
-    # payload: {mass: 1.2, cog: [0, 0, 0.05]}    # kg and m, from the flange
+    # "ARM_A" (left): mounted square; its pendant shows inches. Its pendant also holds someone
+    # else's program ("BCG Op1 Op2 Op3 - 3"); this laptop never saves programs or installations.
+    # Home (set on the pendant): [0, -90, 0, -90, 0, 0] deg.
+    #
+    # TCP and payload come from the pendants' installations, so they are NOT set here (setting
+    # them would override the pendant whenever this laptop takes control). Read back 2026-12-07:
+    # TCP z 152 mm (DH_PGEA), payload 0.6 kg at z 66 mm, on both arms.
+    # tcp: [0, 0, 0.1514, 0, 0, 0]               # m and rad (axis-angle), from the flange
+    # payload: {mass: 0.6, cog: [0, 0, 0.066]}   # kg and m, from the flange
+    #
+    # For the floor check: a capsule from the flange face to the fingertips. Measured with
+    # calipers: 15.24 mm adapter + 136.16 mm gripper = 151.4 mm (adapter measured on one arm
+    # only, so 155). Radius: the 55.5 x 28.8 mm body, with its cable connector out to ~43 mm.
+    tool: {length: 0.155, radius: 0.05}
+    # DH-Robotics PGEA-50-26 on USB-RS485 (python gripper.py status / ./ur gui)
+    gripper: {port: /dev/serial/by-id/usb-MACROSILICON_USB_Serial_3E0a02ae-if00-port0, id: 1, baud: 115200}
 
   arm2:
-    enabled: false
-    ip: 192.168.50.3         # placeholder: set this static IP on arm2's pendant
+    enabled: true
+    ip: 192.168.50.3         # on the USB-C Ethernet adapter (network.direct below)
     sim_ip: 192.168.56.102
+    # "ARM_B" (right): faces arm1 across the same table. The same arm turned ~180 deg, not a mirror
+    # image. Its base is bolted ~20.8 deg off, so its home (set on the pendant) is
+    # [-20.81, -90, 0, -90, 0, 0] deg. That error is fixed in software, not by re-drilling.
+    # Its pendant shows mm.
+    # Base-to-base: yaw ~200.8 deg from arm1 (estimate). Translation NOT measured, so the arms
+    # can't be checked against each other yet.
+    # Same gripper, TCP and payload as arm1 (see there).
+    tool: {length: 0.155, radius: 0.05}
+    # Its own USB-RS485 adapter (answered on ID 1 at 115200 on 2026-12-07).
+    gripper: {port: /dev/serial/by-id/usb-MACROSILICON_USB_Serial_3A0a02kI-if00-port0, id: 1, baud: 115200}
 
 network:                  # the laptop side of the robot network (./ur net up)
   interface: eno2         # wired port the arms (or their switch) plug into
   host_ip: 192.168.50.100/24
   profile: ur5e           # NetworkManager profile name `./ur net up` creates
+  # Arms cabled straight to a second port instead of through a switch. Only that arm's IP
+  # is routed through the port, so it stays on the same subnet. (`ip -br link` lists ports.)
+  direct:
+    - {interface: enx000ec6953dd4, arm: arm2, host_ip: 192.168.50.101}   # USB-C Ethernet adapter
 
 sim:
   image: universalrobots/ursim_e-series:5.26.3   # sim/seed/ matches this version

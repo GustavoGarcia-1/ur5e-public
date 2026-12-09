@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
+import dataclasses
 import math
 import os
 import select
@@ -12,11 +14,13 @@ import time
 import numpy as np
 
 from . import check, net, sim as simmod
-from .arm import Arm, ArmError, _duration, open_arm, open_cell, sim_default
+from .arm import Arm, ArmError, Cancelled, _duration, open_arm, open_cell, sim_default
 from .config import Config, ConfigError, load_config
 from .dashboard import Dashboard, DashboardError
-from .motions import Motion, MotionFileError, motion_store, plan as plan_motion, play as play_motion
+from .gripper import SIM_OBJECT, GripperError, open_gripper
+from .motions import NO_GRIPPER, Motion, MotionFileError, motion_store, plan as plan_motion, play as play_motion
 from .poses import PoseError, pose_store
+from .sequence import Runner, SequenceError, SeqStore, plan as plan_sequence
 
 JOINT_NAMES = ["base", "shoulder", "elbow", "wrist1", "wrist2", "wrist3"]
 
@@ -182,12 +186,44 @@ def cmd_freedrive(cfg: Config, a, sim: bool) -> int:
     return 0
 
 
-def _enter_pressed(timeout: float) -> bool:
+def _line_typed(timeout: float) -> str | None:
+    """A line typed within timeout (stripped, "" for a bare Enter), or None."""
     ready, _, _ = select.select([sys.stdin], [], [], max(0.0, timeout))
-    if ready:
-        sys.stdin.readline()
-        return True
-    return False
+    return sys.stdin.readline().strip().lower() if ready else None
+
+
+def _gripper_for(arm: Arm, sim: bool, why: str, sim_object: int | None = None):
+    """The arm's gripper, opened and initialized, or None (with the reason printed)."""
+    if arm.cfg.gripper is None:
+        return None
+    try:
+        g = open_gripper(arm.cfg, sim, sim_object)
+        if sim:
+            g.init(wait=True)                 # the simulated one has no fingers to catch
+        elif g.init_state() != 1:
+            g.close_port()
+            print(f"note: the gripper isn't initialized (python gripper.py init); {why}")
+            return None
+        return g
+    except (GripperError, OSError) as e:
+        print(f"note: gripper unavailable ({e}; is ./ur gui using it?); {why}")
+        return None
+
+
+def _gripper_command(g, line: str, current: int) -> int:
+    """Handle a typed o / c / 0..1000 while teaching. Returns the new gripper target."""
+    if g is None:
+        print("\n  (no gripper)")
+        return current
+    pos = {"o": 1000, "open": 1000, "c": 0, "close": 0}.get(line)
+    if pos is None:
+        try:
+            pos = min(max(int(line), 0), 1000)
+        except ValueError:
+            print("\n  type o, c or 0..1000 (then Enter) for the gripper; a bare Enter to go on")
+            return current
+    g.move(pos, wait=False)
+    return pos
 
 
 def cmd_record(cfg: Config, a, sim: bool) -> int:
@@ -199,27 +235,39 @@ def cmd_record(cfg: Config, a, sim: bool) -> int:
         raise ArmError("--hz: use 5..125")
     if sim:
         print("note: URSim can't be pushed by hand, so a simulated recording stays still.")
-    with open_arm(a.arm, control=True, sim=sim, config=cfg) as arm:
+    with open_arm(a.arm, control=True, sim=sim, config=cfg) as arm, contextlib.ExitStack() as stack:
+        g = None if a.no_gripper else _gripper_for(arm, sim, "recording the arm only")
+        if g is not None:
+            stack.callback(g.close_port)
+        g_cmd = NO_GRIPPER if g is None else g.position()
         with arm.freedrive():
             print(f"{a.arm}: FREEDRIVE. Move the arm to where the motion starts, then press Enter to start recording.")
-            while not _enter_pressed(0.1):
+            if g is not None:
+                print("  Gripper: type o (open), c (close) or 0..1000, then Enter, any time (recorded once recording).")
+            while (line := _line_typed(0.1)) != "":
+                if line is not None:
+                    g_cmd = _gripper_command(g, line, g_cmd)
                 sys.stdout.write(f"\r  joints deg {_deg(arm.joints())}")
                 sys.stdout.flush()
             print(f"\n{a.arm}: RECORDING. Move it through the motion; press Enter to stop.")
-            ts, qs = [], []
+            ts, qs, gs = [], [], []
             t0 = time.monotonic()
             period = 1.0 / a.hz
             while True:
                 now = time.monotonic() - t0
                 ts.append(now)
                 qs.append(arm.joints())
+                gs.append(g_cmd)
                 if len(ts) % max(1, int(a.hz / 5)) == 0:
                     sys.stdout.write(f"\r  {now:6.1f} s  joints deg {_deg(qs[-1])}")
                     sys.stdout.flush()
-                if _enter_pressed(t0 + len(ts) * period - time.monotonic()):
+                line = _line_typed(t0 + len(ts) * period - time.monotonic())
+                if line == "":
                     break
+                if line is not None:
+                    g_cmd = _gripper_command(g, line, g_cmd)
         print(f"\n{a.arm}: locked.")
-    m = Motion(arm=a.arm, name=a.name, t=np.array(ts), q=np.array(qs))
+    m = Motion(arm=a.arm, name=a.name, t=np.array(ts), q=np.array(qs), g=np.array(gs, dtype=float))
     if m.duration < 0.5:
         raise MotionFileError(f"recording is only {m.duration:.1f} s; nothing saved")
     path = store.save(m, a.hz)
@@ -232,8 +280,18 @@ def cmd_play(cfg: Config, a, sim: bool) -> int:
     m = motion_store(sim).load(a.arm, a.name)
     if a.loop < 1:
         raise ArmError("--loop must be 1 or more")
-    with open_arm(a.arm, control=True, sim=sim, config=cfg) as arm:
+    with open_arm(a.arm, control=True, sim=sim, config=cfg) as arm, contextlib.ExitStack() as stack:
         p = plan_motion(arm, m, a.speed)
+        g = None
+        if p.gripper is not None:
+            if a.no_gripper:
+                p = dataclasses.replace(p, gripper=None)
+            else:
+                g = _gripper_for(arm, sim, "not playing")
+                if g is None:
+                    raise GripperError(f"motion '{a.name}' uses the gripper; fix that, or play the arm "
+                                       "alone with --no-gripper")
+                stack.callback(g.close_port)
         to_start = p.targets[0] - arm.joints()
         j = int(np.argmax(np.abs(to_start)))
         floor = arm.cfg.min_height
@@ -245,14 +303,88 @@ def cmd_play(cfg: Config, a, sim: bool) -> int:
               f"{f' (floor {floor * 1000:.0f} mm)' if floor is not None else ''}\n"
               f"  first moves to the start pose: largest change "
               f"{math.degrees(abs(to_start[j])):.1f} deg ({JOINT_NAMES[j]})")
-        if not _confirm("Play it? Keep a hand on the e-stop.", a.yes):
+        if p.gripper is not None:
+            g0 = p.gripper[0]
+            print(f"  gripper: {f'goes to {g0:.0f} first, then ' if g0 != NO_GRIPPER else ''}"
+                  f"{p.gripper_moves} command(s) during the motion")
+        if not _confirm("Play it? Keep a hand on the e-stop." + (" Fingers clear?" if g else ""), a.yes):
             return 1
         for i in range(a.loop):
             if a.loop > 1:
                 print(f"  {i + 1}/{a.loop}", flush=True)
-            play_motion(arm, m, a.speed, p)
+            play_motion(arm, m, a.speed, p, gripper=g)
         print("done.")
     return 0
+
+
+def _print_sequence(seq, scale: float) -> None:
+    print(f"sequence '{seq.name}': {len(seq.steps)} steps on {', '.join(seq.arms)}, "
+          f"~{seq.seconds:.0f} s of motion at --scale {scale:g}" + (f" x speed {seq.speed:g}" if seq.speed != 1 else ""))
+    for s in seq.steps:
+        print(f"  {s.index:3d}  {s.describe()}")
+
+
+def cmd_seq_list(cfg: Config, a, sim: bool) -> int:
+    store = SeqStore()
+    for name in store.names():
+        try:
+            seq = store.load(name)
+            print(f"{name:20s} {len(seq.steps):3d} steps   arms: {', '.join(seq.arms)}")
+        except SequenceError as e:
+            print(f"{name:20s} INVALID: {e}")
+    if not store.names():
+        print(f"no sequences in {store.root.name}/ yet (see README: Task sequences)")
+    return 0
+
+
+def cmd_seq_check(cfg: Config, a, sim: bool) -> int:
+    seq = SeqStore().load(a.name)
+    with open_cell(seq.arms, control=False, sim=sim, config=cfg) as cell:
+        plan_sequence(seq, {arm.name: arm for arm in cell}, pose_store(sim), a.scale, controller=False)
+    _print_sequence(seq, a.scale)
+    print("ok: poses exist, every path stays above the floor, straight lines are reachable.\n"
+          "(The controllers' safety limits are checked by `seq run`. Arms hitting each other is NOT checked.)")
+    return 0
+
+
+def _ask_operator(step, prompt: str) -> None:
+    if not sys.stdin.isatty():
+        raise ArmError(f"step {step.index} waits for the operator, but this isn't a terminal")
+    if input(f"  [{step.index}] {prompt}\n      Enter = go, q = stop: ").strip().lower() in ("q", "quit", "stop"):
+        raise Cancelled("stopped by the operator")
+
+
+def cmd_seq_run(cfg: Config, a, sim: bool) -> int:
+    seq = SeqStore().load(a.name)
+    with open_cell(seq.arms, control=True, sim=sim, config=cfg) as cell, contextlib.ExitStack() as stack:
+        arms = {arm.name: arm for arm in cell}
+        grippers = {}
+        for n in seq.gripper_arms:
+            g = _gripper_for(arms[n], sim, "can't run this sequence", SIM_OBJECT if sim else None)
+            if g is None:
+                raise GripperError(f"sequence '{seq.name}' uses {n}'s gripper")
+            stack.callback(g.close_port)
+            grippers[n] = g
+        plan_sequence(seq, arms, pose_store(sim), a.scale)
+        _print_sequence(seq, a.scale)
+        if sim and grippers:
+            print(f"  (simulated grippers close on a pretend object at {SIM_OBJECT})")
+        print("NOT checked: the arms hitting each other." + ("" if a.step else " Consider --step for a new sequence."))
+        if not _confirm("Run it? Keep a hand on the e-stop" + (", fingers clear" if grippers else "") + ".", a.yes):
+            return 1
+        try:
+            Runner(seq, arms, grippers, ask=_ask_operator, log=lambda m: print(f"  {m}", flush=True),
+                   step_mode=a.step).run()
+        except Cancelled as e:
+            print(f"stopped: {e}")
+            return 1
+        print("done.")
+    return 0
+
+
+def cmd_gui(cfg: Config, a, sim: bool) -> int:
+    from .gui import serve
+    return serve(cfg, sim, port=a.port, browser=not a.no_browser)
 
 
 def cmd_pose_list(cfg: Config, a, sim: bool) -> int:
@@ -314,10 +446,10 @@ def cmd_go(cfg: Config, a, sim: bool) -> int:
                   f"  move deg  {_deg(delta)}\n"
                   f"  largest: {math.degrees(abs(delta[j])):.1f} deg ({JOINT_NAMES[j]}), "
                   f"about {_duration(abs(delta[j]), v, acc):.1f} s", flush=True)
-            arm.check_move(targets[arm.name], a.speed, a.accel)   # refuse before asking, not after
+            arm.check_move(targets[arm.name], a.speed, a.accel, taught=True)   # refuse before asking, not after
         if not _confirm(f"Move {', '.join(cell.names)}? Keep a hand on the e-stop.", a.yes):
             return 1
-        cell.move_joints(targets, a.speed, a.accel)
+        cell.move_joints(targets, a.speed, a.accel, taught=True)
         print("arrived.")
     return 0
 
@@ -396,13 +528,34 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("name", metavar="NAME")
     sp.add_argument("--hz", type=float, default=50.0, help="samples per second (default 50)")
     sp.add_argument("--force", action="store_true", help="overwrite an existing motion")
+    sp.add_argument("--no-gripper", action="store_true", help="record the arm only")
 
     sp = add("play", cmd_play, "play a recorded motion back (checked first, then asks)")
     sp.add_argument("arm", metavar="ARM")
     sp.add_argument("name", metavar="NAME")
     sp.add_argument("--speed", type=float, default=1.0, help="timing scale: 0.5 = half as fast (default 1)")
     sp.add_argument("--loop", type=int, default=1, help="play it this many times")
+    sp.add_argument("--no-gripper", action="store_true", help="play the arm only, ignoring recorded gripper commands")
     sp.add_argument("-y", "--yes", action="store_true")
+
+    sp = add("seq", None, "task sequences: taught poses + gripper steps on one or more arms")
+    qsub = sp.add_subparsers(dest="seq_command", required=True, metavar="ACTION")
+    qp = qsub.add_parser("list", parents=[common], help="the sequences in sequences/")
+    qp.set_defaults(func=cmd_seq_list)
+    for name, fn, help_ in (("check", cmd_seq_check, "plan and check a sequence without moving (read-only)"),
+                            ("run", cmd_seq_run, "plan, check, show it, ask, then run it")):
+        qp = qsub.add_parser(name, parents=[common], help=help_)
+        qp.add_argument("name", metavar="NAME")
+        qp.add_argument("--scale", type=float, default=0.3,
+                        help="speed: fraction of the arms.yaml speeds (default 0.3)")
+        qp.set_defaults(func=fn)
+        if name == "run":
+            qp.add_argument("--step", action="store_true", help="ask before every step")
+            qp.add_argument("-y", "--yes", action="store_true")
+
+    sp = add("gui", cmd_gui, "control panel in the browser: arms, poses, jogging, grippers")
+    sp.add_argument("--port", type=int, default=8765, help="local port (default 8765)")
+    sp.add_argument("--no-browser", action="store_true", help="don't open a browser tab")
 
     sp = add("pose", None, "list / save / rm named joint poses")
     psub = sp.add_subparsers(dest="pose_command", required=True, metavar="ACTION")
@@ -428,7 +581,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     sp = add("net", None, "set up the laptop's wired port for the arms (NetworkManager)")
     nsub = sp.add_subparsers(dest="net_command", required=True, metavar="ACTION")
-    for name, fn, help_ in (("up", lambda c, a, s: net.net_up(c.network, a.dry_run), "create/activate the profile"),
+    for name, fn, help_ in (("up", lambda c, a, s: net.net_up(c.network, a.dry_run, {n: x.ip for n, x in c.arms.items()}),
+                             "create/activate the profile(s)"),
                             ("down", lambda c, a, s: net.net_down(c.network, a.dry_run), "deactivate it"),
                             ("status", lambda c, a, s: net.net_status(c.network), "show the port's state")):
         np_ = nsub.add_parser(name, parents=[common], help=help_)
@@ -458,7 +612,8 @@ def main(argv: list[str] | None = None) -> int:
     except KeyboardInterrupt:
         print("\ninterrupted", file=sys.stderr)
         return 130
-    except (ConfigError, ArmError, DashboardError, PoseError, MotionFileError, simmod.SimError, net.NetError) as e:
+    except (ConfigError, ArmError, DashboardError, PoseError, MotionFileError, GripperError, SequenceError,
+            simmod.SimError, net.NetError) as e:
         print(f"error: {e}", file=sys.stderr)
         return 1
 

@@ -1,0 +1,39 @@
+# Hand an object from arm1 to arm2. No camera: the object starts in the same place
+# every time (a holder or tape marks), and every pose below is taught by hand.
+#
+# Teach each pose in ./ur gui (Freedrive, then "Save current" on that arm's card),
+# or with ./ur freedrive arm1 --save a1_above_pick, and so on:
+#   arm1: a1_ready, a1_above_pick, a1_pick, a1_handover, a1_retreat
+#   arm2: a2_ready, a2_pre_handover, a2_handover, a2_above_place, a2_place
+# Tips:
+#   - a1_pick: fingers around the object; a1_above_pick: straight above it (5-10 cm).
+#   - At the handover, turn arm2's gripper 90 deg about its approach axis relative to
+#     arm1's, so the fingers don't clash. a2_pre_handover: 5-10 cm back from a2_handover
+#     along the approach. a1_retreat: 5-10 cm straight back from a1_handover.
+#   - linear: true steps go in a straight line; teach them close to the pose before them.
+# Then: ./ur seq check handover, and the first run step by step: ./ur seq run handover --step
+# (or "Step through" in ./ur gui). Arms hitting each other is NOT checked.
+speed: 1.0
+steps:
+  - parallel: [{arm: arm1, gripper: open}, {arm: arm2, gripper: open}]
+  - parallel: [{arm: arm1, go: a1_ready}, {arm: arm2, go: a2_ready}]
+  # arm1 picks
+  - {arm: arm1, go: a1_above_pick}
+  - {arm: arm1, go: a1_pick, linear: true, speed: 0.5}
+  - {arm: arm1, gripper: close, expect: gripped}
+  - {arm: arm1, go: a1_above_pick, linear: true, speed: 0.5}
+  - {arm: arm1, go: a1_handover}
+  # arm2 takes it (one arm moves at a time near the other)
+  - {arm: arm2, go: a2_pre_handover}
+  - {arm: arm2, go: a2_handover, linear: true, speed: 0.3}
+  - {arm: arm2, gripper: close, expect: gripped}
+  - {arm: arm1, gripper: open}
+  - {arm: arm1, go: a1_retreat, linear: true, speed: 0.5}
+  - {arm: arm1, go: a1_ready}
+  # arm2 places
+  - {arm: arm2, go: a2_pre_handover, linear: true, speed: 0.5}
+  - {arm: arm2, go: a2_above_place}
+  - {arm: arm2, go: a2_place, linear: true, speed: 0.5}
+  - {arm: arm2, gripper: open, expect: empty}
+  - {arm: arm2, go: a2_above_place, linear: true, speed: 0.5}
+  - {arm: arm2, go: a2_ready}

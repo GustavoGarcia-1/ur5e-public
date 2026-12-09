@@ -21,7 +21,7 @@ import numpy as np
 
 from .config import ArmConfig, Config, Motion, load_config
 from .dashboard import Dashboard, DashboardError
-from .kinematics import joint_line, lowest_on_path
+from .kinematics import joint_line, linear_path, lowest_on_path, lowest_point
 from .poses import pose_store
 
 if TYPE_CHECKING:
@@ -60,6 +60,10 @@ class LimitError(ArmError, ValueError):
 
 class MotionError(ArmError):
     """A move was refused, interrupted, or ended away from its target."""
+
+
+class Cancelled(MotionError):
+    """A playback or stream stopped on request (a GUI STOP), not by a fault."""
 
 
 def sim_default() -> bool:
@@ -145,6 +149,7 @@ class Arm:
         self._moving: str | None = None          # "joint" | "linear" while a move runs
         self._target: tuple[str, np.ndarray] | None = None
         self._deadline = 0.0
+        self._freedrive = False
         try:
             try:
                 self.dash = Dashboard(self.host)
@@ -173,19 +178,10 @@ class Arm:
         return f"Arm({self.name!r}, host={self.host!r}, control={self._ctl is not None})"
 
     def close(self) -> None:
-        if self._ctl is not None:
-            try:
-                if self._ctl.isProgramRunning():
-                    if self._moving:
-                        self.stop()
-                    self._ctl.stopScript()
-            except Exception:
-                pass
-            try:
-                self._ctl.disconnect()
-            except Exception:
-                pass
-            self._ctl = None
+        try:
+            self.release_control()
+        except Exception:
+            pass
         if self._rx is not None:
             try:
                 self._rx.disconnect()
@@ -286,8 +282,30 @@ class Arm:
         if self.cfg.payload is not None:
             self._ctl.setPayload(self.cfg.payload.mass, list(self.cfg.payload.cog))
 
+    def release_control(self) -> None:
+        """Stop and remove ur_rtde's control script. The arm stays connected read-only."""
+        if self._ctl is None:
+            return
+        try:
+            if self._ctl.isProgramRunning():
+                if self._freedrive:
+                    self.freedrive_off()
+                if self._moving:
+                    self.stop()
+                self._ctl.stopScript()
+        finally:
+            try:
+                self._ctl.disconnect()
+            except Exception:
+                pass
+            self._ctl = None
+            self._freedrive = False
+            self._finish()
+
     def _ready_to_move(self) -> None:
         ctl = self.ctl
+        if self._freedrive:
+            raise MotionError(f"{self.name}: in freedrive; end it before moving")
         if self._moving:
             raise MotionError(f"{self.name}: a move is still running; wait() or stop() it first")
         safety = self.safety_mode()
@@ -298,17 +316,21 @@ class Arm:
                            "./ur stop, or a protective stop). Call arm.take_control() to resume.")
 
     def move_joints(self, q: Sequence[float], speed: float | None = None,
-                    accel: float | None = None, *, wait: bool = True) -> None:
-        """moveJ to joint angles q (rad). speed/accel default to arms.yaml and may not exceed its caps."""
-        self._start_joints(*self._prepare_joints(q, speed, accel))
+                    accel: float | None = None, *, wait: bool = True, taught: bool = False) -> None:
+        """moveJ to joint angles q (rad). speed/accel default to arms.yaml and may not exceed its caps.
+
+        taught=True says q is a pose saved by hand (poses.yaml), for the floor check: see check_floor.
+        """
+        self._start_joints(*self._prepare_joints(q, speed, accel, taught))
         if wait:
             self.wait()
 
-    def check_move(self, q: Sequence[float], speed: float | None = None, accel: float | None = None) -> None:
+    def check_move(self, q: Sequence[float], speed: float | None = None, accel: float | None = None,
+                   *, taught: bool = False) -> None:
         """Run every check move_joints(q) would run (caps, safety limits, floor) without moving."""
-        self._prepare_joints(q, speed, accel)
+        self._prepare_joints(q, speed, accel, taught)
 
-    def _prepare_joints(self, q, speed, accel) -> tuple[np.ndarray, float, float]:
+    def _prepare_joints(self, q, speed, accel, taught: bool = False) -> tuple[np.ndarray, float, float]:
         """Every check a joint move needs, without moving."""
         q = check_joints(q)
         v, a = resolve_motion(self.cfg.motion, "joint", speed, accel)
@@ -316,19 +338,45 @@ class Arm:
         if not self._ctl.isJointsWithinSafetyLimits(q.tolist()):
             raise LimitError(f"{self.name}: target {np.degrees(q).round(2).tolist()} deg is outside the "
                              "arm's safety limits (joint limits / safety planes set on the pendant)")
-        self.check_floor(joint_line(self.joints(), q), "the move")
+        self.check_floor(joint_line(self.joints(), q), "the move", from_here=True, taught=taught)
         return q, v, a
 
-    def check_floor(self, qs: Sequence[Sequence[float]], what: str = "the motion") -> None:
-        """Raise LimitError if any configuration in qs takes the arm's surface below min_height (arms.yaml)."""
+    def check_floor(self, qs: Sequence[Sequence[float]], what: str = "the motion", *,
+                    from_here: bool = False, taught: bool = False) -> None:
+        """Raise LimitError if any configuration in qs takes the arm's surface below min_height (arms.yaml).
+
+        The floor is a margin over a deliberately fat model of the arm and tool, so a
+        gripper picking something off the table is "below" it. Two ends of a move are
+        trusted anyway, because the arm has really been there:
+
+        from_here=True says qs[0] is where the arm is now (an arm parked low, or a tool
+        estimate that is too long). taught=True says qs[-1] is a pose someone guided the
+        arm to by hand and saved. Then the move may go as low as the lower of those
+        trusted ends, and no lower: a path that dips below both is still refused.
+        """
         floor = self.cfg.min_height
         if floor is None:
             return
-        h, point, _ = lowest_on_path(qs)
-        if h < floor:
-            raise LimitError(f"{self.name}: {what} takes the arm's surface at the {point} to {h * 1000:.0f} mm "
-                             f"above the base's mounting surface, below min_height {floor * 1000:.0f} mm "
-                             "in arms.yaml (it would hit the table)")
+        h, point, _ = lowest_on_path(qs, self.cfg.tool)
+        if h >= floor:
+            return
+        h0 = lowest_point(qs[0], self.cfg.tool)[0] if from_here else math.inf
+        h1 = lowest_point(qs[-1], self.cfg.tool)[0] if taught else math.inf
+        low = min(h0, h1)
+        if low < floor:
+            if h >= low - 0.001:
+                return
+            if h1 < floor:
+                raise LimitError(f"{self.name}: {what} would take the {point} to {h * 1000:.0f} mm, lower than "
+                                 f"{'where the arm is now and ' if from_here else ''}the taught pose itself "
+                                 f"({low * 1000:.0f} mm); min_height is {floor * 1000:.0f} mm. Teach a waypoint "
+                                 "in between, or approach it in a straight line")
+            raise LimitError(f"{self.name}: the arm is already below the floor ({h0 * 1000:.0f} mm, min_height "
+                             f"{floor * 1000:.0f} mm) and {what} would take the {point} lower, to "
+                             f"{h * 1000:.0f} mm. Only moves that raise it are allowed")
+        raise LimitError(f"{self.name}: {what} takes the arm's surface at the {point} to {h * 1000:.0f} mm "
+                         f"above the base's mounting surface, below min_height {floor * 1000:.0f} mm "
+                         "in arms.yaml (it would hit the table)")
 
     def _start_joints(self, q: np.ndarray, v: float, a: float) -> None:
         dist = float(np.max(np.abs(q - self.joints())))
@@ -338,14 +386,23 @@ class Arm:
         self._deadline = time.monotonic() + 5.0 + 3.0 * _duration(dist, v, a)
 
     def move_linear(self, pose: Sequence[float], speed: float | None = None,
-                    accel: float | None = None, *, wait: bool = True) -> None:
-        """moveL to TCP pose [x, y, z, rx, ry, rz] (m, rad) in a straight line."""
+                    accel: float | None = None, *, wait: bool = True, taught: bool = False) -> None:
+        """moveL to TCP pose [x, y, z, rx, ry, rz] (m, rad) in a straight line.
+
+        taught=True says the pose is where a hand-taught pose puts the tool (see check_floor).
+        """
         pose = check_pose(pose)
         v, a = resolve_motion(self.cfg.motion, "linear", speed, accel)
         self._ready_to_move()
         if not self._ctl.isPoseWithinSafetyLimits(pose.tolist()):
             raise LimitError(f"{self.name}: pose {pose.round(4).tolist()} is unreachable or outside "
                              "the arm's safety limits")
+        if self.cfg.min_height is not None:
+            qs = linear_path(self.joints(), self.tcp_pose(), pose)
+            if qs is None:
+                raise LimitError(f"{self.name}: can't check the floor along that straight line (no joint "
+                                 "solution near the arm's current one; a singularity on the way?). Use a joint move")
+            self.check_floor(qs, "the straight-line move", from_here=True, taught=taught)
         dist = float(np.linalg.norm(pose[:3] - self.tcp_pose()[:3]))
         if not self._ctl.moveL(pose.tolist(), v, a, True):
             raise MotionError(f"{self.name}: controller refused moveL")
@@ -357,7 +414,7 @@ class Arm:
     def go(self, pose_name: str, speed: float | None = None, accel: float | None = None,
            *, wait: bool = True) -> None:
         """moveJ to a named pose from poses.yaml (poses.sim.yaml in simulation)."""
-        self.move_joints(self.pose(pose_name), speed, accel, wait=wait)
+        self.move_joints(self.pose(pose_name), speed, accel, wait=wait, taught=True)
 
     def pose(self, pose_name: str) -> np.ndarray:
         return pose_store(self.sim).get(self.name, pose_name)
@@ -370,6 +427,8 @@ class Arm:
         """For a move started with wait=False: True while running, False once arrived. Raises on failure."""
         if not self._moving:
             return False
+        if self._moving == "servo":      # a stream: its owner sends every tick and ends it
+            return True
         ctl = self._ctl
         if ctl.getAsyncOperationProgressEx().isAsyncOperationRunning():
             if self.safety_mode() not in CAN_MOVE or not ctl.isProgramRunning():
@@ -414,16 +473,34 @@ class Arm:
         finally:
             self.stop()
 
-    @contextmanager
-    def freedrive(self) -> Iterator[Arm]:
-        """Hand-guiding mode for the duration of the with-block."""
+    @property
+    def in_freedrive(self) -> bool:
+        return self._freedrive
+
+    def freedrive_on(self) -> None:
+        """Hand-guiding mode until freedrive_off(). Moves are refused meanwhile."""
         self._ready_to_move()
         if not self._ctl.teachMode():
             raise MotionError(f"{self.name}: controller refused freedrive")
+        self._freedrive = True
+
+    def freedrive_off(self) -> None:
+        if not self._freedrive:
+            return
+        try:
+            if self._ctl is not None and self._ctl.isProgramRunning():
+                self._ctl.endTeachMode()
+        finally:
+            self._freedrive = False
+
+    @contextmanager
+    def freedrive(self) -> Iterator[Arm]:
+        """Hand-guiding mode for the duration of the with-block."""
+        self.freedrive_on()
         try:
             yield self
         finally:
-            self._ctl.endTeachMode()
+            self.freedrive_off()
 
     def is_steady(self, timeout: float = 1.0) -> bool:
         """True once the arm is fully at rest (URScript is_steady()); waits up to timeout."""
@@ -544,10 +621,10 @@ class Cell:
         return list(self._arms)
 
     def move_joints(self, targets: Mapping[str, Sequence[float]], speed: float | None = None,
-                    accel: float | None = None) -> None:
+                    accel: float | None = None, *, taught: bool = False) -> None:
         """Move several arms at once and wait for all. Ctrl-C stops all of them."""
         # Check every target before any arm starts moving.
-        plans = [(self[name], self[name]._prepare_joints(q, speed, accel)) for name, q in targets.items()]
+        plans = [(self[name], self[name]._prepare_joints(q, speed, accel, taught)) for name, q in targets.items()]
         started: list[Arm] = []
         try:
             for arm, plan in plans:
@@ -563,7 +640,7 @@ class Cell:
            speed: float | None = None, accel: float | None = None) -> None:
         """Send the arms (default: all in the cell) to their pose of this name, together."""
         names = list(names or self._arms)
-        self.move_joints({n: self[n].pose(pose_name) for n in names}, speed, accel)
+        self.move_joints({n: self[n].pose(pose_name) for n in names}, speed, accel, taught=True)
 
     def stop(self) -> None:
         for a in self:

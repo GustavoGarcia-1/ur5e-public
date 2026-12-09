@@ -7,7 +7,9 @@ import shutil
 import subprocess
 from pathlib import Path
 
-from .config import Network
+from typing import Mapping
+
+from .config import DirectPort, Network
 
 
 class NetError(RuntimeError):
@@ -78,9 +80,24 @@ def up_commands(net: Network, exists: bool) -> list[list[str]]:
     return [first, ["nmcli", "connection", "up", net.profile]]
 
 
-def net_up(net: Network, dry_run: bool = False) -> int:
-    _need_nmcli()
-    cmds = up_commands(net, profile_exists(net.profile))
+def direct_up_commands(port: DirectPort, arm_ip: str, exists: bool) -> list[list[str]]:
+    # The port carries one arm: a /32 address and a /32 route to that arm, more specific than
+    # the main port's subnet route, so both ports can share the subnet. Autoconnect is on
+    # (priority above NetworkManager's DHCP default) because the adapter is the arm's alone.
+    settings = [
+        "connection.interface-name", port.interface,
+        "ipv4.method", "manual", "ipv4.addresses", f"{port.host_ip}/32", "ipv4.routes", f"{arm_ip}/32",
+        "ipv4.never-default", "yes", "ipv6.method", "disabled",
+        "connection.autoconnect", "yes", "connection.autoconnect-priority", "50",
+    ]
+    if exists:
+        first = ["nmcli", "connection", "modify", port.profile, *settings]
+    else:
+        first = ["nmcli", "connection", "add", "type", "ethernet", "con-name", port.profile, *settings]
+    return [first, ["nmcli", "connection", "up", port.profile]]
+
+
+def _apply(cmds: list[list[str]], profile: str, iface: str, dry_run: bool) -> bool:
     for cmd in cmds:
         print("$", " ".join(cmd))
         if dry_run:
@@ -89,24 +106,45 @@ def net_up(net: Network, dry_run: bool = False) -> int:
         if r.returncode != 0:
             msg = (r.stderr or r.stdout).strip()
             if cmd[2] == "up" and "carrier" in msg:
-                print(f"profile '{net.profile}' is ready, but {net.interface} has no link yet. "
+                print(f"profile '{profile}' is ready, but {iface} has no link yet. "
                       "Plug in the robot (or its switch) and run ./ur net up again.")
-                return 1
+                return False
             raise NetError(f"{' '.join(cmd[:3])} failed: {msg}\n"
                            f"If it is a permissions problem, run the command above with sudo.")
+    return True
+
+
+def net_up(net: Network, dry_run: bool = False, arm_ips: Mapping[str, str] | None = None) -> int:
+    _need_nmcli()
+    ok = _apply(up_commands(net, profile_exists(net.profile)), net.profile, net.interface, dry_run)
+    if ok and not dry_run:
+        print(f"{net.interface} is {net.host_ip} (profile '{net.profile}')")
+    for port in net.direct:
+        arm_ip = (arm_ips or {})[port.arm]
+        if not iface_exists(port.interface):
+            print(f"{port.interface} (for {port.arm}) isn't plugged in; skipped")
+            ok = False
+            continue
+        done = _apply(direct_up_commands(port, arm_ip, profile_exists(port.profile)), port.profile,
+                      port.interface, dry_run)
+        if not done:
+            ok = False
+        elif not dry_run:
+            print(f"{port.interface} is {port.host_ip}, routing {port.arm} ({arm_ip}) (profile '{port.profile}')")
     if not dry_run:
-        print(f"{net.interface} is {net.host_ip} (profile '{net.profile}'). Next: ./ur check")
-    return 0
+        print("Next: ./ur check")
+    return 0 if ok else 1
 
 
 def net_down(net: Network, dry_run: bool = False) -> int:
     _need_nmcli()
-    cmd = ["nmcli", "connection", "down", net.profile]
-    print("$", " ".join(cmd))
-    if not dry_run:
-        r = _run(cmd, check=False)
-        if r.returncode != 0:
-            raise NetError((r.stderr or r.stdout).strip())
+    for profile in [net.profile] + [d.profile for d in net.direct]:
+        cmd = ["nmcli", "connection", "down", profile]
+        print("$", " ".join(cmd))
+        if not dry_run:
+            r = _run(cmd, check=False)
+            if r.returncode != 0 and profile == net.profile:
+                raise NetError((r.stderr or r.stdout).strip())
     return 0
 
 
@@ -121,7 +159,15 @@ def net_status(net: Network) -> int:
     print(f"wanted: {want}  -> {'ok' if want in addrs else 'missing (./ur net up)'}")
     if shutil.which("nmcli"):
         print(f"profile '{net.profile}': {'exists' if profile_exists(net.profile) else 'not created yet'}")
-    return 0 if want in addrs else 1
+    ok = want in addrs
+    for d in net.direct:
+        have = iface_addresses(d.interface) if iface_exists(d.interface) else []
+        good = ipaddress.IPv4Interface(f"{d.host_ip}/32") in have
+        ok = ok and good
+        state = ("not plugged in" if not iface_exists(d.interface) else
+                 f"link {'up' if iface_carrier(d.interface) else 'DOWN'}, {', '.join(map(str, have)) or 'no address'}")
+        print(f"{d.interface} (direct to {d.arm}): {state} -> {'ok' if good else 'missing (./ur net up)'}")
+    return 0 if ok else 1
 
 
 def _need_nmcli() -> None:

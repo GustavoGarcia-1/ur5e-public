@@ -32,7 +32,8 @@ MOTION_KEYS = (
     "max_joint_speed", "max_joint_accel", "max_linear_speed", "max_linear_accel",
 )
 DEFAULT_KEYS = set(MOTION_KEYS) | {"rtde_frequency", "min_height"}
-ARM_KEYS = DEFAULT_KEYS | {"enabled", "ip", "sim_ip", "tcp", "payload"}
+ARM_KEYS = DEFAULT_KEYS | {"enabled", "ip", "sim_ip", "tcp", "payload", "tool", "gripper"}
+GRIPPER_BAUDS = (9600, 19200, 38400, 57600, 115200)
 
 
 class ConfigError(ValueError):
@@ -58,6 +59,13 @@ class Payload:
 
 
 @dataclass(frozen=True)
+class GripperConfig:
+    port: str           # serial device, ideally /dev/serial/by-id/...
+    slave_id: int = 1
+    baud: int = 115200
+
+
+@dataclass(frozen=True)
 class ArmConfig:
     name: str
     enabled: bool
@@ -68,9 +76,21 @@ class ArmConfig:
     min_height: float | None = 0.03      # m between the arm's surface and its mounting surface; None = off
     tcp: tuple[float, ...] | None = None
     payload: Payload | None = None
+    tool: tuple[float, float] | None = None     # (length, radius) m: mounted tool, for the floor check
+    gripper: GripperConfig | None = None
 
     def host(self, sim: bool) -> str:
         return self.sim_ip if sim else self.ip
+
+
+@dataclass(frozen=True)
+class DirectPort:
+    """A second wired port (e.g. a USB-C Ethernet adapter) with one arm cabled straight to it.
+    Only that arm's IP is routed through it, so it can share the arms' subnet with `interface`."""
+    interface: str
+    arm: str
+    host_ip: str      # this laptop's address on that port, no prefix (set as a /32)
+    profile: str
 
 
 @dataclass(frozen=True)
@@ -78,6 +98,11 @@ class Network:
     interface: str
     host_ip: str      # with prefix, e.g. 192.168.10.100/24
     profile: str
+    direct: tuple[DirectPort, ...] = ()
+
+    def interface_for(self, arm: str) -> str:
+        """The laptop port an arm is reached through."""
+        return next((d.interface for d in self.direct if d.arm == arm), self.interface)
 
     @property
     def iface_addr(self) -> ipaddress.IPv4Interface:
@@ -154,6 +179,11 @@ def load_config(path: str | os.PathLike | None = None) -> Config:
 
     _check_unique(arms, "ip")
     _check_unique(arms, "sim_ip")
+    for d in network.direct:
+        if d.arm not in arms:
+            raise ConfigError(f"network.direct: no arm {d.arm!r} in arms")
+        if d.host_ip in {a.ip for a in arms.values()}:
+            raise ConfigError(f"network.direct: host_ip {d.host_ip} is an arm's IP")
     sim_net = ipaddress.IPv4Network(sim.subnet)
     if sim_net.overlaps(network.subnet):
         raise ConfigError(f"sim.subnet {sim.subnet} overlaps network.host_ip {network.host_ip}")
@@ -212,6 +242,30 @@ def _parse_arm(name: Any, body: Any, defaults: dict) -> ArmConfig:
         if not -1.0 <= min_height <= 1.0:
             raise ConfigError(f"{where}.min_height is in metres; {min_height} looks wrong")
 
+    tool = None
+    if body.get("tool") is not None:
+        t = _mapping(body["tool"], f"{where}.tool")
+        _known(t, {"length", "radius"}, f"{where}.tool")
+        length = _number(_required(t, "length", f"{where}.tool"), f"{where}.tool.length")
+        radius = _number(_required(t, "radius", f"{where}.tool"), f"{where}.tool.radius")
+        if not (0 <= length <= 0.5 and 0 <= radius <= 0.2):
+            raise ConfigError(f"{where}.tool: length 0..0.5 m and radius 0..0.2 m expected")
+        tool = (length, radius)
+
+    gripper = None
+    if body.get("gripper") is not None:
+        g = _mapping(body["gripper"], f"{where}.gripper")
+        _known(g, {"port", "id", "baud"}, f"{where}.gripper")
+        port = _required(g, "port", f"{where}.gripper")
+        sid, baud = g.get("id", 1), g.get("baud", 115200)
+        if not isinstance(port, str) or not port.startswith("/dev/"):
+            raise ConfigError(f"{where}.gripper.port must be a /dev/... path")
+        if not isinstance(sid, int) or isinstance(sid, bool) or not 1 <= sid <= 247:
+            raise ConfigError(f"{where}.gripper.id must be a Modbus id 1..247")
+        if baud not in GRIPPER_BAUDS:
+            raise ConfigError(f"{where}.gripper.baud must be one of {GRIPPER_BAUDS}")
+        gripper = GripperConfig(port=port, slave_id=sid, baud=baud)
+
     enabled = body.get("enabled", True)
     if not isinstance(enabled, bool):
         raise ConfigError(f"{where}.enabled must be true or false")
@@ -226,11 +280,32 @@ def _parse_arm(name: Any, body: Any, defaults: dict) -> ArmConfig:
         min_height=min_height,
         tcp=tcp,
         payload=payload,
+        tool=tool,
+        gripper=gripper,
     )
 
 
+def _parse_direct(d, i: int, main: Network) -> DirectPort:
+    where = f"network.direct[{i}]"
+    d = _mapping(d, where)
+    _known(d, {"interface", "arm", "host_ip", "profile"}, where)
+    host_ip = str(_required(d, "host_ip", where))
+    try:
+        addr = ipaddress.IPv4Address(host_ip)
+    except ValueError:
+        raise ConfigError(f"{where}.host_ip {host_ip!r}: a plain address like 192.168.10.101 (no prefix)") from None
+    if addr not in main.subnet or addr == main.iface_addr.ip:
+        raise ConfigError(f"{where}.host_ip {host_ip}: pick a free address inside {main.subnet}, "
+                          f"not {main.iface_addr.ip}")
+    port = DirectPort(interface=str(_required(d, "interface", where)), arm=str(_required(d, "arm", where)),
+                      host_ip=host_ip, profile=str(d.get("profile") or f"{main.profile}-{d.get('arm')}"))
+    if port.interface == main.interface:
+        raise ConfigError(f"{where}.interface is network.interface; a direct port is a second port")
+    return port
+
+
 def _parse_network(n: dict) -> Network:
-    _known(n, {"interface", "host_ip", "profile"}, "network")
+    _known(n, {"interface", "host_ip", "profile", "direct"}, "network")
     host_ip = str(_required(n, "host_ip", "network"))
     try:
         iface = ipaddress.IPv4Interface(host_ip)
@@ -238,11 +313,20 @@ def _parse_network(n: dict) -> Network:
         raise ConfigError(f"network.host_ip {host_ip!r} must look like 192.168.10.100/24") from None
     if "/" not in host_ip or iface.network.prefixlen == 32:
         raise ConfigError(f"network.host_ip {host_ip!r} needs a prefix, e.g. /24")
-    return Network(
+    main = Network(
         interface=str(_required(n, "interface", "network")),
         host_ip=host_ip,
         profile=str(_required(n, "profile", "network")),
     )
+    raw = n.get("direct") or []
+    if not isinstance(raw, list):
+        raise ConfigError("network.direct: a list of {interface, arm, host_ip}")
+    direct = tuple(_parse_direct(d, i, main) for i, d in enumerate(raw))
+    for key in ("interface", "arm", "host_ip", "profile"):
+        vals = [getattr(d, key) for d in direct]
+        if len(set(vals)) != len(vals):
+            raise ConfigError(f"network.direct: two entries share the same {key}")
+    return Network(main.interface, main.host_ip, main.profile, direct)
 
 
 def _parse_sim(s: dict) -> SimConfig:

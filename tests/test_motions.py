@@ -6,7 +6,7 @@ import pytest
 
 from urcell.arm import Arm, LimitError
 from urcell.config import load_config
-from urcell.motions import Motion, MotionFileError, MotionStore, PLAY_HZ, plan, resample
+from urcell.motions import NO_GRIPPER, PLAY_HZ, Motion, MotionFileError, MotionStore, plan, resample
 
 D = math.radians
 FOLDED = np.radians([90.091, -0.087, -162.025, -108.609, 179.742, 90.2])
@@ -43,6 +43,37 @@ def test_save_load_round_trip(tmp_path):
     assert (tmp_path / "arm1" / "wave.csv").read_text().startswith("# arm1 'wave'")
     with pytest.raises(MotionFileError, match="no motion 'nope'"):
         store.load("arm1", "nope")
+
+
+def test_gripper_column_round_trip(tmp_path):
+    store = MotionStore(tmp_path)
+    m = wrist_wave(seconds=2.0)
+    m.g = np.full(len(m.t), float(NO_GRIPPER))
+    m.g[10:], m.g[60:] = 1000, 0
+    store.save(m, 50)
+    assert (tmp_path / "arm1" / "wave.csv").read_text().splitlines()[1].endswith(",gripper")
+    np.testing.assert_array_equal(store.load("arm1", "wave").g, m.g)
+    m.name, m.g = "plain", np.full(len(m.t), float(NO_GRIPPER))     # never commanded: 7 columns, as before
+    store.save(m, 50)
+    assert "gripper" not in (tmp_path / "arm1" / "plain.csv").read_text()
+    assert store.load("arm1", "plain").g is None
+    bad = tmp_path / "arm1" / "bad.csv"
+    bad.write_text("0,0,0,0,0,0,0,500\n0.1,0,0,0,0,0,0,5000\n")
+    with pytest.raises(MotionFileError, match="0..1000"):
+        store.load("arm1", "bad")
+
+
+def test_gripper_commands_are_held_and_timed(write_config):
+    m = wrist_wave(seconds=2.0, amp_deg=5.0)
+    m.g = np.where(m.t < 1.0, 700.0, 0.0)                        # close at t = 1 s
+    p = plan(fake_arm(write_config), m, 1.0)
+    assert p.gripper_moves == 1 and p.gripper[0] == 700
+    assert set(np.unique(p.gripper)) == {0, 700}                   # held, never interpolated
+    assert np.argmax(p.gripper == 0) / PLAY_HZ == pytest.approx(1.0, abs=1.5 / PLAY_HZ)
+    slow = plan(fake_arm(write_config), m, 0.5)
+    assert np.argmax(slow.gripper == 0) / PLAY_HZ == pytest.approx(2.0, abs=1.5 / PLAY_HZ)
+    assert len(slow.gripper) == len(slow.targets)
+    assert plan(fake_arm(write_config), wrist_wave(amp_deg=5.0), 1.0).gripper is None
 
 
 def test_resample_scales_time():

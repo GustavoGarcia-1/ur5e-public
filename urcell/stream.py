@@ -22,13 +22,15 @@ arm with servoStop.
 
 from __future__ import annotations
 
+import contextlib
 import math
+import threading
 import time
 from typing import TYPE_CHECKING, Sequence
 
 import numpy as np
 
-from .arm import CAN_MOVE, LimitError, MotionError, check_joints
+from .arm import CAN_MOVE, Cancelled, LimitError, MotionError, check_joints
 from .kinematics import lowest_point
 
 if TYPE_CHECKING:
@@ -73,14 +75,27 @@ class Streamer:
         self.ticks = 0
         self._next = 0.0                # monotonic time of the next tick
         self._last = 0.0                # monotonic time of the last command
+        # For a stream that shares the arm with other threads (./ur gui): every controller
+        # call is made holding `lock` (never while waiting for the tick), and `cancel` is
+        # checked under it first, so once a STOP has taken the lock and stopped the arm,
+        # nothing more is sent.
+        self.lock: contextlib.AbstractContextManager = contextlib.nullcontext()
+        self.cancel: threading.Event | None = None
 
-    def send(self, target: Sequence[float]) -> None:
+    def send(self, target: Sequence[float], exact: bool = False) -> None:
         """Wait for the next tick, then command one step toward target (rad).
 
         Pacing uses this process's own clock (ur_rtde's waitPeriod paces at the
         control interface's rate, not this stream's). Each step is also sized by
         the time that really passed since the last one, never more than one tick,
         so calling send() too often cannot make the arm faster than the caps.
+
+        exact=True is for callers that already produce a smooth setpoint every tick
+        (a policy's own command filter). The target is commanded as it is, without
+        the braking shaping, which would make a moving setpoint trail by its stopping
+        distance (v^2/2a). A step faster than max_joint_speed is refused, not slowed.
+        Acceleration is then the caller's job. The floor, safety-mode and jump
+        checks still run.
         """
         ctl = self.arm.ctl
         target = check_joints(target)
@@ -98,16 +113,27 @@ class Streamer:
         else:
             self._next = now
             step_dt = self.dt
-        q, v = limit_step(self.q, self.v, target, step_dt, self.vmax, self.amax)
+        if exact:
+            speed = np.abs(target - self.q) / self.dt
+            if np.max(speed) > self.vmax * (1 + 1e-6):
+                j = int(np.argmax(speed))
+                raise LimitError(f"{self.arm.name}: stream step is {speed[j]:.2f} rad/s on {JOINTS[j]}, "
+                                 f"above max_joint_speed {self.vmax} in arms.yaml; refusing")
+            q, v = target, (target - self.q) / self.dt
+        else:
+            q, v = limit_step(self.q, self.v, target, step_dt, self.vmax, self.amax)
         if self.floor is not None:
-            h, point = lowest_point(q)
+            h, point = lowest_point(q, self.arm.cfg.tool)
             if h < self.floor:
                 raise LimitError(f"{self.arm.name}: the stream would take the arm's surface at the {point} "
                                  f"to {h * 1000:.0f} mm, below min_height {self.floor * 1000:.0f} mm")
-        if self.arm.safety_mode() not in CAN_MOVE or not ctl.isProgramRunning():
-            self.arm._raise_why_stopped()
-        if not ctl.servoJ(q.tolist(), 0.0, 0.0, self.dt, LOOKAHEAD, GAIN):
-            raise MotionError(f"{self.arm.name}: controller refused servoJ")
+        with self.lock:
+            if self.cancel is not None and self.cancel.is_set():
+                raise Cancelled(f"{self.arm.name}: stopped")
+            if self.arm.safety_mode() not in CAN_MOVE or not ctl.isProgramRunning():
+                self.arm._raise_why_stopped()
+            if not ctl.servoJ(q.tolist(), 0.0, 0.0, self.dt, LOOKAHEAD, GAIN):
+                raise MotionError(f"{self.arm.name}: controller refused servoJ")
         self.q, self.v = q, v
         self.ticks += 1
         self._last = now
@@ -124,11 +150,14 @@ class Streamer:
         deadline = time.monotonic() + timeout
         while True:
             if np.max(np.abs(target - self.q)) <= 1e-5 and np.max(np.abs(self.v)) <= 1e-4:
-                off = float(np.max(np.abs(self.arm.joints() - target)))
-                if off <= SETTLED_TOL and np.max(np.abs(self.arm.rx.getActualQd())) <= SETTLED_SPEED:
+                with self.lock:
+                    off = float(np.max(np.abs(self.arm.joints() - target)))
+                    still = np.max(np.abs(self.arm.rx.getActualQd())) <= SETTLED_SPEED
+                if off <= SETTLED_TOL and still:
                     return
             if time.monotonic() > deadline:
-                off = float(np.max(np.abs(self.arm.joints() - target)))
+                with self.lock:
+                    off = float(np.max(np.abs(self.arm.joints() - target)))
                 raise MotionError(f"{self.arm.name}: still {math.degrees(off):.2f} deg from the final target "
                                   f"after {timeout:.0f} s")
             self.send(target)

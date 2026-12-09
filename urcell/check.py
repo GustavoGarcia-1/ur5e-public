@@ -90,6 +90,16 @@ def _check_laptop(cfg: Config, r: Report) -> None:
     else:
         r.fail(f"{n.interface} has {', '.join(map(str, addrs)) or 'no IPv4 address'}, not {n.host_ip}",
                "./ur net up")
+    for d in n.direct:
+        if not net.iface_exists(d.interface):
+            r.fail(f"{d.interface} (direct port for {d.arm}) isn't plugged in", "plug in its USB Ethernet adapter")
+            continue
+        if not net.iface_carrier(d.interface):
+            r.fail(f"{d.interface} (direct port for {d.arm}): no link", f"cable it to {d.arm}'s control box")
+        elif f"{d.host_ip}/32" in map(str, net.iface_addresses(d.interface)):
+            r.ok(f"{d.interface} has {d.host_ip}, direct to {d.arm}")
+        else:
+            r.fail(f"{d.interface} (direct port for {d.arm}) doesn't have {d.host_ip}", "./ur net up")
 
 
 def _check_arm(cfg: Config, arm: ArmConfig, sim: bool, r: Report) -> None:
@@ -100,10 +110,11 @@ def _check_arm(cfg: Config, arm: ArmConfig, sim: bool, r: Report) -> None:
     # 1. route
     if not sim:
         dev, src = net.route_to(host)
-        if dev == cfg.network.interface:
+        want = cfg.network.interface_for(arm.name)
+        if dev == want:
             r.ok(f"route via {dev} from {src}")
         else:
-            r.fail(f"traffic to {host} would leave via {dev or 'nowhere'}, not {cfg.network.interface}",
+            r.fail(f"traffic to {host} would leave via {dev or 'nowhere'}, not {want}",
                    f"./ur net up, and keep the arm's IP inside {cfg.network.subnet} (arms.yaml)")
             return   # don't knock on the robot's ports over the wrong network
 

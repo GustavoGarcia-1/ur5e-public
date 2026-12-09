@@ -1,0 +1,476 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>UR5e Control</title>
+<style>
+:root {
+  --bg: #f3f4f6; --card: #ffffff; --fg: #1b2230; --muted: #667085; --line: #d9dde3;
+  --btn: #eef1f5; --btn-hover: #e2e7ee; --accent: #2f6fde;
+  --ok: #18794e; --ok-bg: #e3f5ec; --warn: #9a4a00; --warn-bg: #fff1dc; --bad: #c62828; --bad-bg: #fde8e8;
+  --stop: #d92d20; --stop-fg: #ffffff;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #13161b; --card: #1c2027; --fg: #e6e9ef; --muted: #98a2b3; --line: #2e3440;
+    --btn: #2a303a; --btn-hover: #343b47; --accent: #6aa0ff;
+    --ok: #4cc38a; --ok-bg: #12301f; --warn: #f5a524; --warn-bg: #3a2a0c; --bad: #ff6b6b; --bad-bg: #3a1515;
+    --stop: #e5484d; --stop-fg: #ffffff;
+  }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--fg); font: 14px/1.4 system-ui, -apple-system, "Segoe UI", sans-serif; }
+header.top { position: sticky; top: 0; z-index: 5; display: flex; align-items: center; gap: 16px; flex-wrap: wrap;
+  padding: 10px 16px; background: var(--card); border-bottom: 1px solid var(--line); }
+h1 { font-size: 18px; margin: 0; }
+h2 { font-size: 17px; margin: 0; }
+h3 { font-size: 13px; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); margin: 14px 0 6px; font-weight: 600; }
+.mode { font-weight: 700; padding: 3px 10px; border-radius: 6px; }
+.mode.sim { background: #dbe7ff; color: #1c4fb8; }
+.mode.real { background: var(--bad-bg); color: var(--bad); }
+.speed { display: flex; align-items: center; gap: 8px; margin-left: auto; }
+.speed input { width: 160px; }
+button { font: inherit; padding: 6px 12px; border-radius: 6px; border: 1px solid var(--line); background: var(--btn); color: var(--fg); cursor: pointer; }
+button:hover:not(:disabled) { background: var(--btn-hover); }
+button:disabled { opacity: .4; cursor: not-allowed; }
+button.stop, button.stopall { background: var(--stop); color: var(--stop-fg); border-color: var(--stop); font-weight: 700; }
+button.stopall { font-size: 16px; padding: 10px 22px; letter-spacing: .03em; }
+input, select { font: inherit; color: var(--fg); background: var(--card); border: 1px solid var(--line); border-radius: 6px; padding: 5px 7px; }
+input[type=number] { width: 64px; }
+main { display: grid; grid-template-columns: repeat(auto-fit, minmax(560px, 1fr)); gap: 16px; padding: 16px; }
+.card { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 14px 16px; }
+.head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin: 8px 0; }
+.row h3 { margin: 0 6px 0 0; }
+.sep { width: 1px; height: 22px; background: var(--line); margin: 0 4px; }
+.muted { color: var(--muted); }
+.badge { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 12px; font-weight: 600; background: var(--btn); color: var(--muted); }
+.badge.ok { background: var(--ok-bg); color: var(--ok); }
+.badge.warn { background: var(--warn-bg); color: var(--warn); }
+.badge.bad { background: var(--bad-bg); color: var(--bad); }
+.badge:empty { display: none; }
+.err { color: var(--bad); font-weight: 500; margin: 6px 0; }
+.err:empty { display: none; }
+.cols { display: grid; grid-template-columns: 1fr 1fr; gap: 18px; }
+table.jog { border-collapse: collapse; width: 100%; }
+table.jog td { padding: 3px 4px; border-bottom: 1px solid var(--line); }
+table.jog td:last-child { text-align: right; white-space: nowrap; }
+table.jog button { width: 38px; padding: 4px 0; font-weight: 700; }
+.num { font-variant-numeric: tabular-nums; text-align: right; }
+.clear.warn { color: var(--warn); font-weight: 600; }
+.gripper, .teach { border-top: 1px solid var(--line); margin-top: 12px; }
+.bar { width: 180px; height: 10px; background: var(--btn); border-radius: 5px; overflow: hidden; }
+.bar > div { height: 100%; background: var(--accent); width: 0; transition: width .2s; }
+.banner { position: sticky; top: 58px; z-index: 4; margin: 0 16px; padding: 10px 14px; border-radius: 8px; background: var(--bad-bg); color: var(--bad); font-weight: 600; }
+.logcard { margin: 0 16px 16px; }
+.seqcard { margin: 16px 16px 0; }
+.prompt { background: var(--warn-bg); color: var(--warn); padding: 8px 12px; border-radius: 6px; font-weight: 600; margin: 8px 0; }
+.prompt:empty { display: none; }
+ol.steps { margin: 6px 0; padding-left: 28px; max-height: 260px; overflow: auto; }
+ol.steps li { padding: 1px 0; }
+ol.steps li.done { color: var(--muted); }
+ol.steps li.cur { color: var(--accent); font-weight: 700; }
+#log { list-style: none; margin: 0; padding: 0; max-height: 220px; overflow: auto; font: 12.5px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; }
+#log li.error { color: var(--bad); }
+#log li.warn { color: var(--warn); }
+.hint { color: var(--muted); font-size: 12px; }
+@media (max-width: 640px) {
+  main { grid-template-columns: 1fr; padding: 16px; }
+  .cols { grid-template-columns: 1fr; }
+  .speed { margin-left: 0; }
+}
+</style>
+</head>
+<body>
+<header class="top">
+  <h1>UR5e cell</h1>
+  <span id="mode" class="mode"></span>
+  <label class="speed">Speed <input id="speed" type="range" min="5" max="100" step="5"> <b id="speedv"></b></label>
+  <button id="stopall" class="stopall" title="Esc or Space">STOP ALL</button>
+</header>
+<div id="banner" class="banner" hidden></div>
+<section class="card seqcard">
+  <div class="head"><h2>Sequence</h2><select id="seqsel"></select>
+    <button id="seqcheck">Check</button><button id="seqstep">Step through</button><button id="seqrun">Run</button>
+    <span class="sep"></span><button id="seqnext">Next ▶</button><button id="seqauto">Run the rest</button>
+    <span class="badge" id="seqstatus"></span><span class="muted" id="seqhold"></span></div>
+  <div class="err" id="seqerr"></div>
+  <div class="prompt" id="seqprompt"></div>
+  <ol class="steps" id="seqsteps"></ol>
+  <p class="hint">sequences/NAME.yaml: taught poses and gripper steps, run in order at the header speed. Everything
+    is checked before the first move, except the arms hitting each other: step through a new sequence first.
+    STOP, Esc or Space stops it.</p>
+</section>
+<main id="arms"></main>
+<section class="card logcard">
+  <div class="head"><h2>Log</h2><span class="hint">Esc or Space = STOP ALL. The pendant e-stop is the real stop.</span></div>
+  <ol id="log"></ol>
+</section>
+<script>
+"use strict";
+const TOKEN = "__TOKEN__";
+const INITIAL = __STATE__;
+const JOINTS = ["base", "shoulder", "elbow", "wrist 1", "wrist 2", "wrist 3"];
+const $ = (s, el = document) => el.querySelector(s);
+let state = null, offline = false;
+const built = {}, gripperOk = {};
+
+function flash(msg) {
+  const b = $("#banner");
+  b.textContent = msg; b.hidden = false;
+  clearTimeout(flash.t);
+  flash.t = setTimeout(() => { if (!offline) b.hidden = true; }, 7000);
+}
+
+async function post(path, body = {}) {
+  try {
+    const r = await fetch(path, { method: "POST", headers: { "Content-Type": "application/json", "X-Token": TOKEN },
+                                  body: JSON.stringify(body) });
+    const j = await r.json();
+    if (!j.ok) flash(j.error || "error");
+    return j;
+  } catch (e) {
+    flash("The control server is not responding. Use the pendant e-stop if anything is moving.");
+    return { ok: false };
+  }
+}
+const armPost = (arm, op, body) => post(`/api/arm/${arm}/${op}`, body);
+const stopAll = () => post("/api/stop_all");
+
+const esc = (s) => String(s).replace(/[<>&"]/g, (c) => ({ "<": "&lt;", ">": "&gt;", "&": "&amp;", '"': "&quot;" })[c]);
+function fillSelect(sel, items, none) {
+  const want = items.join("\n");
+  if (sel.dataset.list === want) return;
+  const keep = sel.value;
+  sel.innerHTML = items.map((p) => `<option value="${esc(p)}">${esc(p)}</option>`).join("") || `<option value="">${none}</option>`;
+  if (items.includes(keep)) sel.value = keep;
+  sel.dataset.list = want;
+}
+function badge(el, text, cls) { el.textContent = text || ""; el.className = "badge" + (cls ? " " + cls : ""); }
+function dis(el, op, off) { const b = $(`[data-op="${op}"]`, el); if (b) b.disabled = !!off; }
+
+function buildArm(a) {
+  const el = document.createElement("section");
+  el.className = "card";
+  el.innerHTML = `
+  <div class="head"><h2>${a.name}</h2><span class="muted">${a.host}</span>
+    <span class="badge" data-f="robot"></span><span class="badge" data-f="safety"></span>
+    <span class="badge" data-f="ctl"></span><span class="muted" data-f="slider"></span>
+    <span class="muted" data-f="busy"></span></div>
+  <div class="err" data-f="err"></div>
+  <div class="row">
+    <button data-op="connect">Connect</button><button data-op="disconnect">Disconnect</button><span class="sep"></span>
+    <button data-op="bringup">Power on</button><button data-op="poweroff">Power off</button>
+    <button data-op="unlock">Unlock</button><span class="sep"></span>
+    <button data-op="control">Take control</button><button data-op="release">Release</button>
+    <button data-op="freedrive">Freedrive</button>
+    <button data-op="stop" class="stop">STOP</button>
+  </div>
+  <div class="cols">
+    <div>
+      <h3>Joints, step <select data-f="jstep"><option>1</option><option selected>5</option><option>10</option></select> °</h3>
+      <table class="jog">${JOINTS.map((n, i) => `<tr><td>${n}</td><td class="num" data-j="${i}">–</td>
+        <td><button data-jog="${i}" data-dir="-1">−</button> <button data-jog="${i}" data-dir="1">+</button></td></tr>`).join("")}</table>
+    </div>
+    <div>
+      <h3>Tool, base frame, step <select data-f="cstep"><option>1</option><option selected>10</option><option>50</option></select> mm</h3>
+      <table class="jog">${["x", "y", "z"].map((ax, i) => `<tr><td>${ax.toUpperCase()}</td><td class="num" data-c="${i}">–</td>
+        <td><button data-cart="${ax}" data-dir="-1">−</button> <button data-cart="${ax}" data-dir="1">+</button></td></tr>`).join("")}</table>
+      <p class="hint" data-f="rot"></p>
+      <p class="clear" data-f="clear"></p>
+    </div>
+  </div>
+  <div class="row"><h3>Poses</h3><select data-f="poses"></select><button data-op="go">Go</button><span class="sep"></span>
+    <input data-f="pname" placeholder="new pose name" size="14"><button data-op="save">Save current</button></div>
+  <div class="teach">
+    <h3>Teach &amp; replay</h3>
+    <div class="row"><input data-f="mname" placeholder="new motion name" size="16">
+      <button data-op="record">● Record</button><span class="badge" data-f="rec"></span></div>
+    <div class="row"><select data-f="motions"></select>
+      <select data-f="mspeed" title="playback timing: 0.5× takes twice as long">
+        <option value="0.25">0.25×</option><option value="0.5">0.5×</option><option value="1" selected>1×</option></select>
+      <button data-op="play">▶ Play</button><span class="badge warn" data-f="playing"></span></div>
+    <p class="hint">Record puts the arm in freedrive and samples it 50 times a second while you guide it by hand.
+      Gripper clicks (Open, Close, Move) are recorded and replayed at the same moments.
+      Stop &amp; save locks the arm. Play checks the whole motion first, then asks. STOP / Esc / Space cancels it.</p>
+  </div>
+  <div class="gripper" data-f="gbox">
+    <h3>Gripper <span class="muted" data-f="gport" style="text-transform:none;font-weight:400"></span></h3>
+    <div class="err" data-f="gerr"></div>
+    <div class="row"><span class="badge" data-f="ginit"></span><span class="badge" data-f="gstate"></span>
+      <div class="bar"><div data-f="gbar"></div></div><span class="num" data-f="gpos"></span></div>
+    <div class="row"><button data-op="g_connect">Connect</button><button data-op="g_init">Init</button>
+      <button data-op="g_open">Open</button><button data-op="g_close">Close</button><button data-op="g_stop" class="stop">Stop</button></div>
+    <div class="row">Position <input type="range" min="0" max="1000" step="10" value="500" data-f="gslider">
+      <b class="num" data-f="gslv">500</b><button data-op="g_move">Move</button></div>
+    <div class="row">Force <input type="number" min="20" max="30" value="30" data-f="gforce"> %
+      Speed <input type="number" min="1" max="30" value="30" data-f="gspeed"> %
+      <button data-op="g_limits">Set</button><span class="hint">capped at 30 %</span></div>
+  </div>`;
+  const f = (k) => $(`[data-f="${k}"]`, el);
+  f("gslider").addEventListener("input", () => { f("gslv").textContent = f("gslider").value; });
+  el.addEventListener("click", (ev) => onClick(a.name, el, ev));
+  $("#arms").appendChild(el);
+  return el;
+}
+
+async function onClick(name, el, ev) {
+  const b = ev.target.closest("button");
+  if (!b || b.disabled || !state) return;
+  const a = state.arms.find((x) => x.name === name), st = a.state || {};
+  const f = (k) => $(`[data-f="${k}"]`, el);
+  if (b.dataset.jog !== undefined)
+    return armPost(name, "jog_joint", { joint: +b.dataset.jog, deg: +b.dataset.dir * +f("jstep").value });
+  if (b.dataset.cart)
+    return armPost(name, "jog_cart", { axis: b.dataset.cart, mm: +b.dataset.dir * +f("cstep").value });
+  const op = b.dataset.op;
+  switch (op) {
+    case "control":
+      if (!state.sim && !confirm(`Take control of ${name}?\n\nThe pendant must be in Remote mode. Anything running on the pendant stops.`)) return;
+      break;
+    case "bringup":
+      if (!confirm(`Power on ${name} and release its brakes?\nThe joints click and can shift slightly.`)) return;
+      break;
+    case "poweroff":
+      if (!confirm(`Power off ${name}? The brakes will hold it where it is.`)) return;
+      break;
+    case "freedrive":
+      return armPost(name, "freedrive", { on: !st.freedrive });
+    case "go": {
+      const pose = f("poses").value;
+      if (!pose) return;
+      const p = await armPost(name, "go", { pose, preview: true });
+      if (!p.ok) return;
+      const r = p.result;
+      if (!confirm(`Move ${name} to "${pose}"?\n\nLargest change: ${r.largest_deg}° (${r.joint}), about ${r.seconds} s at ` +
+                   `${Math.round(state.speed * 100)} % speed.\nLowest point on the way: ${r.lowest_part}, ${r.lowest_mm} mm above the table.` +
+                   `\n\nKeep a hand on the e-stop.`)) return;
+      return armPost(name, "go", { pose });
+    }
+    case "save": {
+      const pname = f("pname").value.trim();
+      if (!pname) return flash("Type a name for the pose first.");
+      const exists = a.poses.includes(pname);
+      if (exists && !confirm(`Overwrite pose "${pname}"?`)) return;
+      const r = await armPost(name, "save_pose", { name: pname, overwrite: exists });
+      if (r.ok) f("pname").value = "";
+      return;
+    }
+    case "record": {
+      if (a.recording) return armPost(name, "record_stop");
+      const mname = f("mname").value.trim();
+      if (!mname) return flash("Type a name for the motion first.");
+      const exists = a.motions.includes(mname);
+      if (exists && !confirm(`Overwrite motion "${mname}"?`)) return;
+      if (!st.freedrive && !confirm(`Record "${mname}"?\n\n${name} goes into FREEDRIVE: hold it and guide it by hand. ` +
+                                    `Press Stop & save when you're done.`)) return;
+      const r = await armPost(name, "record", { name: mname, overwrite: exists });
+      if (r.ok) f("mname").value = "";
+      return;
+    }
+    case "play": {
+      const mn = f("motions").value;
+      if (!mn) return;
+      const speed = +f("mspeed").value;
+      const p = await armPost(name, "play", { name: mn, speed, preview: true });
+      if (!p.ok) return;
+      const r = p.result;
+      let msg = `Play "${mn}" on ${name}?\n\n${r.seconds} s at ${speed}× (recorded ${r.recorded_s} s).\n` +
+                `Fastest joint: ${r.peak_joint}, ${r.peak} rad/s (cap ${r.cap}).\n` +
+                `Lowest point: ${r.lowest_part}, ${r.lowest_mm} mm above the table.\n` +
+                `First moves to the start: largest change ${r.start_deg}° (${r.start_joint}), about ${r.start_s} s.`;
+      if (r.uses_gripper)
+        msg += `\nGripper: ${r.gripper_start != null ? `goes to ${r.gripper_start} first, then ` : ""}` +
+               `${r.gripper_moves} command(s) during the motion. Are the fingers clear?`;
+      if (!confirm(msg + "\n\nKeep a hand on the e-stop. STOP / Esc / Space cancels it.")) return;
+      if (r.uses_gripper) gripperOk[name] = true;
+      return armPost(name, "play", { name: mn, speed });
+    }
+    case "g_init":
+      if (!confirm("Init moves the gripper's fingers: they open and close to calibrate.\n\nAre the fingers clear?")) return;
+      gripperOk[name] = true;
+      break;
+    case "g_open": case "g_close": case "g_move":
+      if (!gripperOk[name]) {
+        if (!confirm("The gripper's fingers will move. Are they clear?")) return;
+        gripperOk[name] = true;
+      }
+      if (op === "g_move") return armPost(name, "g_move", { pos: +f("gslider").value });
+      break;
+    case "g_limits":
+      return armPost(name, "g_limits", { force: +f("gforce").value, speed: +f("gspeed").value });
+  }
+  armPost(name, op);
+}
+
+function updateArm(a) {
+  const el = built[a.name] || (built[a.name] = buildArm(a));
+  const st = a.state || {}, f = (k) => $(`[data-f="${k}"]`, el);
+  const conn = !!st.connected, ctl = conn && st.control, running = st.robot_mode === "RUNNING";
+  const safe = st.safety_mode === "NORMAL" || st.safety_mode === "REDUCED";
+  const busy = !!a.busy, rec = a.recording, playing = a.playing;
+  const canMove = ctl && running && safe && !st.moving && !st.freedrive && !busy && !rec && !playing;
+
+  badge(f("robot"), conn ? st.robot_mode : "not connected", conn ? (running ? "ok" : "warn") : "bad");
+  badge(f("safety"), conn ? st.safety_mode : "", safe ? "ok" : "bad");
+  badge(f("ctl"), !conn ? "" : st.freedrive ? "FREEDRIVE" : st.moving ? "MOVING" : ctl ? "in control" : "read-only",
+        st.freedrive || st.moving ? "warn" : ctl ? "ok" : "");
+  f("slider").textContent = conn ? `pendant slider ${st.slider} %` : "";
+  f("busy").textContent = busy ? a.busy + "…" : "";
+  f("err").textContent = conn ? "" : (a.error || "");
+
+  dis(el, "connect", conn || busy); dis(el, "disconnect", !conn || busy);
+  dis(el, "bringup", !conn || running || busy); dis(el, "poweroff", !conn || st.robot_mode === "POWER_OFF" || busy);
+  dis(el, "unlock", !conn || st.safety_mode !== "PROTECTIVE_STOP");
+  dis(el, "control", !conn || ctl || !running || busy); dis(el, "release", !ctl || busy);
+  const fd = $('[data-op="freedrive"]', el);
+  fd.textContent = st.freedrive ? "End freedrive" : "Freedrive";
+  fd.disabled = !ctl || st.moving || busy || !!rec;
+  dis(el, "stop", !conn);
+  el.querySelectorAll("[data-jog],[data-cart]").forEach((b) => { b.disabled = !canMove; });
+  dis(el, "go", !canMove || !a.poses.length); dis(el, "save", !conn);
+
+  el.querySelectorAll("[data-j]").forEach((td, i) => { td.textContent = conn ? st.joints[i].toFixed(2) + "°" : "–"; });
+  el.querySelectorAll("[data-c]").forEach((td, i) => { td.textContent = conn ? st.tcp[i].toFixed(1) + " mm" : "–"; });
+  f("rot").textContent = conn ? `rotation (axis-angle, rad): ${st.tcp.slice(3).map((x) => x.toFixed(3)).join(", ")}` : "";
+  const cl = f("clear");
+  if (conn) {
+    const tool = a.tool ? `tool ${Math.round(a.tool[0] * 1000)} mm long modelled` : "no tool modelled";
+    cl.textContent = `Lowest point: ${st.clearance_part}, ${st.clearance_mm} mm above the table ` +
+                     `(floor ${a.floor_mm ?? "off"} mm; ${tool})`;
+    const below = a.floor_mm != null && st.clearance_mm < a.floor_mm;
+    if (below) cl.textContent += ". Below the floor margin: jogs may only raise it; saved poses are still allowed.";
+    cl.className = "clear" + (a.floor_mm != null && st.clearance_mm < a.floor_mm + 50 ? " warn" : "");
+  } else { cl.textContent = ""; }
+
+  fillSelect(f("poses"), a.poses, "(none saved)");
+  fillSelect(f("motions"), a.motions, "(none recorded)");
+  const rb = $('[data-op="record"]', el);
+  rb.textContent = rec ? "■ Stop & save" : "● Record";
+  rb.className = rec ? "stop" : "";
+  rb.disabled = rec ? false : !(ctl && running && safe && !st.moving && !busy && !playing);
+  badge(f("rec"), rec ? `● REC ${rec.seconds.toFixed(1)} s` + (rec.ended ? ` (${rec.ended})` : "") : "", rec ? "bad" : "");
+  dis(el, "play", !canMove || !a.motions.length);
+  f("playing").textContent = playing ? `playing ${playing}` : "";
+
+  const gbox = f("gbox");
+  gbox.hidden = !a.has_gripper;
+  if (a.has_gripper) {
+    const g = a.gripper, gconn = a.gripper_connected, ginit = !!g && g.init === 1;
+    f("gport").textContent = a.gripper_port || "";
+    f("gerr").textContent = a.gripper_error || "";
+    badge(f("ginit"), g ? g.init_text : (gconn ? "" : "not connected"), g ? (ginit ? "ok" : "warn") : "bad");
+    badge(f("gstate"), g && ginit ? g.state_text : "", g && g.state === 0 ? "warn" : g && g.state === 3 ? "bad" : "ok");
+    f("gbar").style.width = ginit ? (g.position / 10) + "%" : "0";
+    f("gpos").textContent = ginit ? `${g.position} / 1000 (${g.mm} mm open)` : "";
+    dis(gbox, "g_connect", gconn); dis(gbox, "g_init", !gconn || !!playing);
+    ["g_open", "g_close", "g_move", "g_limits"].forEach((op) => dis(gbox, op, !ginit || !!playing));
+    dis(gbox, "g_stop", !ginit);
+  }
+}
+
+let lastCheck = null, lastRunAt = 0;
+function renderSeq() {
+  fillSelect($("#seqsel"), state.sequences, "(none in sequences/)");
+  const s = state.seq, sel = $("#seqsel").value;
+  const live = s && (s.status === "running" || s.status === "waiting");
+  const useCheck = !live && lastCheck && lastCheck.name === sel && lastCheck.t > lastRunAt;
+  const show = live ? s : (!useCheck && s && s.name === sel ? s : null);   // a run, or (below) the last check
+  $("#seqcheck").disabled = live || !sel;
+  $("#seqstep").disabled = live || !sel;
+  $("#seqrun").disabled = live || !sel;
+  $("#seqnext").disabled = !(s && s.status === "waiting");
+  $("#seqauto").disabled = !(live && s.step_mode);
+  const cls = { running: "warn", waiting: "warn", done: "ok", stopped: "", error: "bad" };
+  badge($("#seqstatus"), show ? `${show.name}: ${show.status}` : "", show ? cls[show.status] : "");
+  $("#seqhold").textContent = live && s.holding.length ? `holding: ${s.holding.join(", ")}` : "";
+  $("#seqerr").textContent = show && show.error ? show.error : "";
+  $("#seqprompt").textContent = live && s.prompt ? s.prompt + "  →  press Next" : "";
+  let steps = [], cur = 0;
+  if (show) { steps = show.steps; cur = show.current; }
+  else if (lastCheck && lastCheck.name === sel) steps = lastCheck.steps;
+  const key = JSON.stringify([steps, cur, show && show.status]);
+  if ($("#seqsteps").dataset.key !== key) {
+    $("#seqsteps").innerHTML = steps.map((t, i) =>
+      `<li class="${i + 1 < cur ? "done" : i + 1 === cur && live ? "cur" : ""}">${esc(t)}</li>`).join("");
+    $("#seqsteps").dataset.key = key;
+  }
+}
+async function seqCheck() {
+  const name = $("#seqsel").value;
+  const r = await post("/api/seq/check", { name });
+  if (!r.ok) return null;
+  lastCheck = { ...r.result, t: Date.now() };
+  renderSeq();
+  return r.result;
+}
+async function seqStart(step) {
+  const c = await seqCheck();
+  if (!c) return;
+  const notes = c.notes.length ? "\n\n" + c.notes.join("\n") : "";
+  if (!confirm(`${step ? "Step through" : "Run"} "${c.name}" on ${c.arms.join(" + ")}?\n\n${c.steps.length} steps, ` +
+               `~${c.seconds} s of motion at ${Math.round(c.speed * 100)} % speed.${notes}\n\n` +
+               `NOT checked: the arms hitting each other.${step ? " You press Next before every step." : ""}\n` +
+               `Keep a hand on the e-stop.`)) return;
+  Object.keys(gripperOk).forEach((k) => { gripperOk[k] = true; });
+  lastRunAt = Date.now();
+  post("/api/seq/run", { name: c.name, step });
+}
+$("#seqcheck").addEventListener("click", seqCheck);
+$("#seqstep").addEventListener("click", () => seqStart(true));
+$("#seqrun").addEventListener("click", () => seqStart(false));
+$("#seqnext").addEventListener("click", () => post("/api/seq/next", {}));
+$("#seqauto").addEventListener("click", () => post("/api/seq/next", { auto: true }));
+$("#seqsel").addEventListener("change", renderSeq);
+
+let logKey = "";
+function render() {
+  const m = $("#mode");
+  m.textContent = state.sim ? "SIMULATION" : "REAL ROBOT";
+  m.className = "mode " + (state.sim ? "sim" : "real");
+  document.title = (state.sim ? "SIM · " : "REAL · ") + "UR5e Control";
+  const sp = $("#speed");
+  if (document.activeElement !== sp) sp.value = Math.round(state.speed * 100);
+  $("#speedv").textContent = Math.round(state.speed * 100) + " %";
+  state.arms.forEach(updateArm);
+  renderSeq();
+  const key = state.log.length + (state.log.length ? state.log[state.log.length - 1].t + state.log[state.log.length - 1].msg : "");
+  if (key !== logKey) {
+    logKey = key;
+    $("#log").innerHTML = state.log.slice().reverse().map((e) =>
+      `<li class="${e.level}">${e.t} ${e.who ? "[" + e.who + "] " : ""}${e.msg.replace(/[<&]/g, (c) => (c === "<" ? "&lt;" : "&amp;"))}</li>`).join("");
+  }
+}
+
+async function tick() {
+  try {
+    const r = await fetch("/api/state", { cache: "no-store" });
+    state = await r.json();
+    if (offline) { offline = false; $("#banner").hidden = true; }
+    render();
+  } catch (e) {
+    offline = true;
+    const b = $("#banner");
+    b.textContent = "The control server is not responding. Use the pendant e-stop if anything is moving.";
+    b.hidden = false;
+  }
+  setTimeout(tick, 250);
+}
+
+$("#stopall").addEventListener("click", stopAll);
+$("#speed").addEventListener("change", (e) => post("/api/speed", { fraction: e.target.value / 100 }));
+$("#speed").addEventListener("input", (e) => { $("#speedv").textContent = e.target.value + " %"; });
+document.addEventListener("keydown", (e) => {
+  const typing = e.target.matches("input:not([type=range]), textarea");
+  if (e.key === "Escape" || (e.key === " " && !typing)) {
+    e.preventDefault();
+    stopAll();
+  }
+});
+state = INITIAL;
+render();
+setTimeout(tick, 250);
+</script>
+</body>
+</html>

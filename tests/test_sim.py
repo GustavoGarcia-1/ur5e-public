@@ -5,6 +5,7 @@ few degrees; the floor test swings arm1's shoulder ~120 deg toward the table.
 Every test puts the arms back where it found them.
 """
 
+import dataclasses
 import socket
 import threading
 import time
@@ -14,13 +15,22 @@ import pytest
 
 import urcell
 from urcell import motions, poses
-from urcell.arm import Arm
+from urcell.arm import Arm, Cancelled
 from urcell.config import load_config
 from urcell.dashboard import Dashboard
+from urcell.gripper import SimGripper
+from urcell.kinematics import flange_pose, solve_ik
+from urcell.sequence import Runner, parse, plan as plan_sequence
 from urcell.kinematics import joint_line, lowest_point
 from urcell.rtde_probe import probe
 
 CFG = load_config()
+# The simulated arms carry no tool; arms.yaml's `tool` is the real gripper (and an oversized
+# estimate), which would put URSim's resting pose "below the floor". Tool modelling has unit tests.
+# The tests also exercise speeds above the real cell's 10 % caps, which URSim doesn't mind.
+SIM_MOTION = dict(joint_speed=0.5, max_joint_speed=1.0, linear_speed=0.1, max_linear_speed=0.25)
+CFG = dataclasses.replace(CFG, arms={n: dataclasses.replace(a, tool=None, motion=dataclasses.replace(a.motion, **SIM_MOTION))
+                                     for n, a in CFG.arms.items()})
 SIM_HOSTS = {a.name: a.sim_ip for a in CFG.arms.values()}
 
 
@@ -46,7 +56,7 @@ def scratch_poses(tmp_path, monkeypatch):
 
 @pytest.fixture
 def cell():
-    with urcell.open_cell(control=True, sim=True) as c:
+    with urcell.open_cell(control=True, sim=True, config=CFG) as c:
         start = {a.name: a.joints() for a in c}
         yield c
         for a in c:
@@ -168,6 +178,79 @@ def test_playback_follows_the_recording_within_the_caps(cell):
     assert np.abs(qd).max() < 1.05 * p.peak_speed              # measured, not commanded
     assert np.abs(qd).max() > 0.8 * p.peak_speed               # and it really moved
     np.testing.assert_allclose(arm.joints(), m.q[-1], atol=np.radians(0.05))
+
+
+def test_playback_drives_the_gripper_on_time_and_cancel_stops_it(cell):
+    arm = cell["arm1"]
+    m = wave_from(arm.joints())                                   # 3 s, ends where it starts
+    m.g = np.select([m.t < 1.0, m.t < 2.0], [1000.0, 0.0], 600.0)
+    grip, sent = SimGripper(), []
+    grip.init(wait=True)
+    real_move = grip.move
+    grip.move = lambda pos, **kw: (sent.append((time.monotonic(), pos)), real_move(pos, **kw))[1]
+    p = motions.plan(arm, m, 1.0)
+    motions.play(arm, m, 1.0, p, gripper=grip)
+    assert [pos for _, pos in sent] == [1000, 0, 600]              # start position, then the two commands
+    assert sent[2][0] - sent[1][0] == pytest.approx(1.0, abs=0.1)
+
+    sent.clear()
+    cancel, lock = threading.Event(), threading.RLock()
+    threading.Timer(0.5, cancel.set).start()                       # STOP before the 1 s close
+    with pytest.raises(Cancelled):
+        motions.play(arm, m, 1.0, p, gripper=grip, cancel=cancel, lock=lock)
+    t_stop = time.monotonic()
+    while np.abs(arm.rx.getActualQd()).max() > 1e-3 and time.monotonic() - t_stop < 2.0:
+        time.sleep(0.01)
+    assert time.monotonic() - t_stop < 0.5
+    assert [pos for _, pos in sent] == [1000]                      # nothing after the stop
+    assert not arm.moving
+
+
+def test_two_arm_sequence_hands_over_and_stops_on_cancel(cell):
+    store = poses.pose_store(True)
+    for a in cell:
+        q = a.joints()
+        above = q + np.radians([6, 0, 0, 0, 0, 0])
+        T = flange_pose(above)
+        T[2, 3] -= 0.03                                            # 30 mm straight down
+        store.save(a.name, "t_ready", q)
+        store.save(a.name, "t_above", above)
+        store.save(a.name, "t_pick", solve_ik(T, above))
+    seq = parse({"steps": [
+        {"parallel": [{"arm": "arm1", "gripper": "open"}, {"arm": "arm2", "gripper": "open"}]},
+        {"arm": "arm1", "go": "t_above"},
+        {"arm": "arm1", "go": "t_pick", "linear": True},
+        {"arm": "arm1", "gripper": "close", "expect": "gripped"},
+        {"arm": "arm1", "go": "t_above", "linear": True},
+        {"arm": "arm2", "go": "t_above"},
+        {"arm": "arm2", "gripper": "close", "expect": "gripped"},
+        {"arm": "arm1", "gripper": "open", "expect": "empty"},
+        {"parallel": [{"arm": "arm1", "go": "t_ready"}, {"arm": "arm2", "go": "t_ready"}]},
+    ]}, "sim-handover")
+    arms = {a.name: a for a in cell}
+    grippers = {}
+    for n in arms:
+        grippers[n] = SimGripper(object_pos=500)
+        grippers[n].init(wait=False)
+        grippers[n]._init = 1
+    plan_sequence(seq, arms, store, 1.0)
+    r = Runner(seq, arms, grippers)
+    r.run()
+    assert r.holding == {"arm2"}
+    for n in arms:
+        np.testing.assert_allclose(arms[n].joints(), store.get(n, "t_ready"), atol=np.radians(0.3))
+
+    cancel = threading.Event()
+    plan_sequence(seq, arms, store, 1.0)
+    r = Runner(seq, arms, grippers, cancel=cancel)
+    t = threading.Timer(0.3, cancel.set)                           # mid-way through arm1's first move
+    t.start()
+    with pytest.raises(Cancelled):
+        r.run()
+    t_stop = time.monotonic()
+    while np.abs(arms["arm1"].rx.getActualQd()).max() > 1e-3 and time.monotonic() - t_stop < 2.0:
+        time.sleep(0.01)
+    assert time.monotonic() - t_stop < 1.0 and r.current <= 2 and not arms["arm1"].moving
 
 
 def test_leaving_a_stream_early_stops_the_arm(cell):
